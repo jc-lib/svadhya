@@ -16,7 +16,7 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 const GROQ_MODEL = 'llama-3.3-70b-versatile';
-const GEMINI_MODEL = 'gemini-helium';
+const GEMINI_MODEL = 'gemini-3.8-flash';
 
 function createGeminiClient(apiKey: string) {
   return new GoogleGenAI({
@@ -957,7 +957,7 @@ app.post('/api/generate-summary', async (req, res) => {
 
     if (status === 401 || status === 403 || /API_KEY_INVALID|invalid_api_key|permission|unauthorized/i.test(message)) {
       res.status(status === 401 ? 401 : 403).json({
-        error: 'The API key could not be verified. Please check your Groq or Gemini key in AI Keys.',
+        error: `${message} — Please check your key in AI Keys.`,
       });
       return;
     }

@@ -1,5 +1,5 @@
 const GROQ_MODEL = 'llama-3.3-70b-versatile';
-const GEMINI_MODEL = 'gemini-helium';
+const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-2.5-flash'];
 
 interface CFEnv {
   GROQ_API_KEY?: string;
@@ -140,49 +140,63 @@ async function generateWithGroq(params: DeckParams, apiKey: string) {
 
 async function generateWithGemini(params: DeckParams, apiKey: string) {
   const { systemInstruction, prompt } = buildPrompts(params);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 50000);
+  let lastError: Error | null = null;
 
-  try {
-    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify({
-        model: GEMINI_MODEL,
-        input: prompt,
-        system_instruction: systemInstruction,
-        store: false,
-        generation_config: {
-          thinking_level: 'low',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-        },
-      }),
-    });
+  for (const model of GEMINI_MODELS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 50000);
 
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const errMsg = data?.error?.message || `Gemini API error (${res.status})`;
-      throw new Error(`Gemini (${res.status}): ${errMsg}`);
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: systemInstruction }] },
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.4,
+              responseMimeType: 'application/json',
+            },
+          }),
+        }
+      );
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const errMsg = data?.error?.message || `Gemini API error (${res.status})`;
+        const err = new Error(`Gemini (${res.status}): ${errMsg}`);
+        if (res.status === 404 || /not found|not supported/i.test(errMsg)) {
+          lastError = err;
+          continue;
+        }
+        throw err;
+      }
+
+      const parts = data?.candidates?.[0]?.content?.parts;
+      const rawText = Array.isArray(parts)
+        ? parts
+            .map((p: { text?: string }) => p?.text || '')
+            .join('')
+            .trim()
+        : '';
+
+      if (!rawText) {
+        throw new Error(`Received an empty ${params.outputLanguage.toUpperCase()} response from Gemini.`);
+      }
+
+      return normalizeParsedDeck(rawText, params.outputLanguage, params.pageCount);
+    } finally {
+      clearTimeout(timer);
     }
-
-    const rawText =
-      data?.output_text?.trim() ||
-      data?.outputs?.find((o: { type?: string; text?: string }) => o.type === 'text')?.text?.trim();
-    if (!rawText) {
-      throw new Error(`Received an empty ${params.outputLanguage.toUpperCase()} response from Gemini.`);
-    }
-
-    return normalizeParsedDeck(rawText, params.outputLanguage, params.pageCount);
-  } finally {
-    clearTimeout(timer);
   }
+
+  throw lastError || new Error('Gemini could not generate a summary.');
 }
 
 export async function onRequestPost(context: { request: Request; env: CFEnv }) {
@@ -265,7 +279,7 @@ export async function onRequestPost(context: { request: Request; env: CFEnv }) {
 
     if (status === 401 || status === 403 || /API_KEY_INVALID|invalid_api_key|permission|unauthorized/i.test(message)) {
       return Response.json(
-        { error: 'The API key could not be verified. Please check your Groq or Gemini key in AI Keys.' },
+        { error: `${message} — Please check your key in AI Keys.` },
         { status: status === 401 ? 401 : 403 }
       );
     }
