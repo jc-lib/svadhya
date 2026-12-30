@@ -1,0 +1,6 @@
+{
+  "name": "BoiAtlas",
+  "description": "A curated library of bestselling English and Bengali books transformed into colorful 3–5 page visual summaries and infographics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
