@@ -1,4 +1,9 @@
-const GROQ_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_MODELS = [
+  'llama-3.3-70b-versatile',
+  'openai/gpt-oss-120b',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.1-8b-instant',
+];
 const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-2.5-flash'];
 
 interface CFEnv {
@@ -97,45 +102,86 @@ function normalizeParsedDeck(rawText: string, outputLanguage: 'en' | 'bn', pageC
   };
 }
 
+async function fetchAvailableGroqModels(apiKey: string): Promise<string[]> {
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string; active?: boolean }> };
+    if (!Array.isArray(data.data)) return [];
+    return data.data
+      .filter((m) => m?.id && m.active !== false && !/whisper|tts|guard|safeguard|prompt-guard|orpheus/i.test(m.id))
+      .map((m) => m.id as string);
+  } catch {
+    return [];
+  }
+}
+
 async function generateWithGroq(params: DeckParams, apiKey: string) {
   const { systemInstruction, prompt } = buildPrompts(params);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 50000);
+  const tried = new Set<string>();
+  const candidates = [...GROQ_MODELS];
+  let discovered = false;
+  let lastError: Error | null = null;
 
-  try {
-    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: GROQ_MODEL,
-        temperature: 0.4,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemInstruction },
-          { role: 'user', content: prompt },
-        ],
-      }),
-    });
+  while (candidates.length > 0) {
+    const model = candidates.shift()!;
+    if (tried.has(model)) continue;
+    tried.add(model);
 
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const errMsg = data?.error?.message || `Groq API error (${res.status})`;
-      throw new Error(`Groq (${res.status}): ${errMsg}`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 50000);
+
+    try {
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.4,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: prompt },
+          ],
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const errMsg = data?.error?.message || `Groq API error (${res.status})`;
+        const err = new Error(`Groq (${res.status}): ${errMsg}`);
+        if (res.status === 404 || /does not exist|not found|decommissioned|not have access/i.test(errMsg)) {
+          lastError = err;
+          if (candidates.length === 0 && !discovered) {
+            discovered = true;
+            const liveModels = await fetchAvailableGroqModels(apiKey);
+            for (const m of liveModels) {
+              if (!tried.has(m)) candidates.push(m);
+            }
+          }
+          continue;
+        }
+        throw err;
+      }
+
+      const rawText = data?.choices?.[0]?.message?.content?.trim();
+      if (!rawText) {
+        throw new Error(`Received an empty ${params.outputLanguage.toUpperCase()} response from Groq.`);
+      }
+
+      return normalizeParsedDeck(rawText, params.outputLanguage, params.pageCount);
+    } finally {
+      clearTimeout(timer);
     }
-
-    const rawText = data?.choices?.[0]?.message?.content?.trim();
-    if (!rawText) {
-      throw new Error(`Received an empty ${params.outputLanguage.toUpperCase()} response from Groq.`);
-    }
-
-    return normalizeParsedDeck(rawText, params.outputLanguage, params.pageCount);
-  } finally {
-    clearTimeout(timer);
   }
+
+  throw lastError || new Error('No accessible Groq chat model found for this API key.');
 }
 
 async function generateWithGemini(params: DeckParams, apiKey: string) {

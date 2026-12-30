@@ -15,7 +15,12 @@ dotenv.config({ path: path.resolve(__dirname, '.env') });
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-const GROQ_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_MODELS = [
+  'llama-3.3-70b-versatile',
+  'openai/gpt-oss-120b',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.1-8b-instant',
+];
 const GEMINI_MODEL = 'gemini-3.8-flash';
 
 function createGeminiClient(apiKey: string) {
@@ -618,6 +623,22 @@ async function generateDeckWithGemini(
   };
 }
 
+async function fetchAvailableGroqModels(apiKey: string): Promise<string[]> {
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string; active?: boolean }> };
+    if (!Array.isArray(data.data)) return [];
+    return data.data
+      .filter((m) => m?.id && m.active !== false && !/whisper|tts|guard|safeguard|prompt-guard|orpheus/i.test(m.id))
+      .map((m) => m.id as string);
+  } catch {
+    return [];
+  }
+}
+
 async function generateDeckWithGroq(
   params: {
     title: string;
@@ -682,65 +703,90 @@ async function generateDeckWithGroq(
     .filter(Boolean)
     .join('\n');
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 55000);
+  const tried = new Set<string>();
+  const candidates = [...GROQ_MODELS];
+  let discovered = false;
+  let lastError: Error | null = null;
 
-  try {
-    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: GROQ_MODEL,
-        temperature: 0.4,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemInstruction },
-          { role: 'user', content: prompt },
-        ],
-      }),
-    });
+  while (candidates.length > 0) {
+    const model = candidates.shift()!;
+    if (tried.has(model)) continue;
+    tried.add(model);
 
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const errMsg = data?.error?.message || `Groq API error (${res.status})`;
-      throw new Error(`Groq (${res.status}): ${errMsg}`);
-    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 55000);
 
-    const rawText = data?.choices?.[0]?.message?.content?.trim();
-    if (!rawText) {
-      throw new Error(`Received an empty ${outputLanguage.toUpperCase()} response from Groq.`);
-    }
-
-    let parsed: Record<string, unknown>;
     try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-      parsed = JSON.parse(cleaned);
-    }
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.4,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: prompt },
+          ],
+        }),
+      });
 
-    if (!Array.isArray(parsed.pages) || parsed.pages.length === 0) {
-      throw new Error(`Generated ${outputLanguage.toUpperCase()} summary format was incomplete.`);
-    }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const errMsg = data?.error?.message || `Groq API error (${res.status})`;
+        const err = new Error(`Groq (${res.status}): ${errMsg}`);
+        if (res.status === 404 || /does not exist|not found|decommissioned|not have access/i.test(errMsg)) {
+          lastError = err;
+          if (candidates.length === 0 && !discovered) {
+            discovered = true;
+            const liveModels = await fetchAvailableGroqModels(apiKey);
+            for (const m of liveModels) {
+              if (!tried.has(m)) candidates.push(m);
+            }
+          }
+          continue;
+        }
+        throw err;
+      }
 
-    return {
-      readingTime: String(parsed.readingTime || (outputLanguage === 'bn' ? '৫ মিনিটে পড়ুন' : '5 min read')),
-      coreThesis: String(parsed.coreThesis || ''),
-      editorialNote: String(
-        parsed.editorialNote ||
-          (outputLanguage === 'bn'
-            ? 'মূল ভাবনা ও কাঠামোর মৌলিক দৃশ্যমান সংক্ষেপ।'
-            : 'Original visual synthesis of core ideas and themes.')
-      ),
-      pages: parsed.pages.slice(0, pageCount),
-    };
-  } finally {
-    clearTimeout(timer);
+      const rawText = data?.choices?.[0]?.message?.content?.trim();
+      if (!rawText) {
+        throw new Error(`Received an empty ${outputLanguage.toUpperCase()} response from Groq.`);
+      }
+
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+        parsed = JSON.parse(cleaned);
+      }
+
+      if (!Array.isArray(parsed.pages) || parsed.pages.length === 0) {
+        throw new Error(`Generated ${outputLanguage.toUpperCase()} summary format was incomplete.`);
+      }
+
+      return {
+        readingTime: String(parsed.readingTime || (outputLanguage === 'bn' ? '৫ মিনিটে পড়ুন' : '5 min read')),
+        coreThesis: String(parsed.coreThesis || ''),
+        editorialNote: String(
+          parsed.editorialNote ||
+            (outputLanguage === 'bn'
+              ? 'মূল ভাবনা ও কাঠামোর মৌলিক দৃশ্যমান সংক্ষেপ।'
+              : 'Original visual synthesis of core ideas and themes.')
+        ),
+        pages: parsed.pages.slice(0, pageCount),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
+
+  throw lastError || new Error('No accessible Groq chat model found for this API key.');
 }
 
 const app = express();
